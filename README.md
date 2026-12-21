@@ -1,8 +1,8 @@
-# Predictive Incident Alerting for Cloud Infrastructure
+# Predictive Incident Alerting
 
-A machine learning pipeline for predicting cloud infrastructure incidents (traffic spikes, resource saturation, memory leaks, cascading failures) before they occur. The system ingests time-series telemetry data, extracts multiscale sliding-window features, and compares four predictive approaches — from a simple rule-based threshold to calibrated gradient boosting — with full error analysis and per-incident-type evaluation.
+A lightweight Python time-series alerting pipeline that generates synthetic univariate telemetry, extracts multiscale sliding-window features, trains four classifiers with chronological cross-validation and embargo gaps, and evaluates detection quality and lead time.
 
----
+The classification target uses a forward horizon (`H = 10`), but at the validation F1-optimal threshold (`0.8185`) the selected model primarily acts as an early-onset detector rather than predicting incidents prior to start (`0/6` alerts before start and `6/6` during incident on the test split for `SEED = 167`, median lead time `-5.5` steps, with `0` `memory_leak` incidents falling into that 15% test tail).
 
 ## Quick Start
 
@@ -15,264 +15,104 @@ python src/predict.py
 pytest tests/ -v
 ```
 
-All pipeline logs are appended to `pipeline.log` with per-script tags (`[prepare_data]`, `[train]`, `[evaluate]`, `[predict]`).
-
----
+Logs are appended to `pipeline.log` with per-script tags (`[prepare_data]`, `[train]`, `[evaluate]`, `[predict]`).
 
 ## Problem Formulation
 
-Predict whether an anomaly will occur within a future horizon of `H = 10` time steps, based on features extracted from the preceding historical window.
+At each time step `t`, predict whether any incident label occurs within the next `H = 10` steps:
 
-- **Target ($y$):** `1` if any incident label exists in `[t, t + H]`, else `0`.
-- **Multiscale Windows:** A **Short Window** (`W = 20`) captures sudden shifts; a **Long Window** (`W = 100`) establishes baseline context and drift detection.
-- **Feature Count:** 12 engineered features per sample (see Feature Engineering below).
+- **Target (`y`):** `1` if any `labels[t : t + H] == 1`, else `0`.
+- **Feature windows:** Short window (`W = 20`) for rapid shifts and Long window (`W = 100`) for baseline context and slow drift (`12` features total: `Short_Mean`, `Short_p90`, `Short_p99`, `Short_Min`, `Short_Trend`, `Short_Std`, `Short_Kurtosis`, `Long_Mean`, `Long_Std`, `Long_Trend`, `Mean_Ratio`, `Std_Ratio`).
+- **Chronological splits with embargo:** 70% train / 15% val / 15% test with an embargo gap of `LONG_WINDOW + HORIZON = 110` samples between splits so no window or label horizon overlaps across split boundaries.
 
----
+## Synthetic Data (`src/generate_synthetic_timeseries.py`)
 
-## Data Generation
+Uses a local `numpy.random.default_rng(seed)` (no global RNG state). The base signal combines a diurnal sine wave (period 1440, centered at 50, amplitude 10), Student-t noise (`df = 4`, `scale = 6.0`), and a random-walk drift (`std = 0.15`), with 50 injected incidents across 4 types (`traffic_spike`, `resource_saturation`, `memory_leak`, `cascading_failure`) and 20 unlabeled false precursors.
 
-The synthetic dataset (`src/generate_synthetic_timeseries.py`) simulates realistic cloud telemetry with deliberate difficulty:
+| Split | Normal (`y=0`) | Incident (`y=1`) | Total |
+|-------|---------------:|-----------------:|------:|
+| Train (70%) | 7,722 | 2,701 | 10,423 |
+| Val (15%) | 1,811 | 312 | 2,123 |
+| Test (15%) | 1,741 | 383 | 2,124 |
 
-### Signal Design
-- **Base signal:** Diurnal (24h) sinusoidal pattern centered at 50 with amplitude 10.
-- **Heavy-tailed noise:** Student-t distribution (`df = 4`, `σ = 6.0`) instead of Gaussian. This produces occasional extreme outliers that mimic real-world latency spikes, making simple threshold rules unreliable.
-- **Non-stationary drift:** A random walk component (`σ = 0.15` per step) causes the baseline to wander over time, preventing models from relying on static absolute thresholds.
+## Models & Validation Protocol
 
-### 4 Incident Types
-| Type | Mechanism | Precursor | Detection Difficulty |
-|------|-----------|-----------|---------------------|
-| **Traffic Spike** | Sudden +15–30 burst | Weak noisy ramp (20 steps) | Medium — burst is clear but precursor is noisy |
-| **Resource Saturation** | Gradual climb to ceiling (100) | Noisy ramp + random perturbation | Medium — clip at ceiling is detectable |
-| **Memory Leak** | Slow cumulative drift (+0.15–0.35/step) | None | **Hard** — drift competes with background noise |
-| **Cascading Failure** | Brief dip → explosive spike | Inverted precursor (dip) | Medium-Hard — dip confuses trend-based features |
+1. **Rule-Based Baseline** (`src/rule_based.py`): triggers when `Mean_Ratio > 1.15` or `Short_p99 > 75`.
+2. **Logistic Regression**: `StandardScaler` + `LogisticRegression(class_weight='balanced')`.
+3. **Random Forest**: `GridSearchCV` over `n_estimators`, `max_depth`, `min_samples_split`, `min_samples_leaf` with `class_weight='balanced'`.
+4. **Gradient Boosting (Calibrated)**: `GridSearchCV` + `CalibratedClassifierCV(method='isotonic', cv=TimeSeriesSplit(n_splits=3, gap=110))`.
 
-### Adversarial Elements
-- **False precursors** (20 injected): Noise bursts that mimic pre-incident ramps but are followed by normal operation. These specifically challenge the model's ability to distinguish real signals from noise.
-- **Signal-to-noise ratio ≈ 3–5:1** (vs. the trivial 15–25:1 of a simple Gaussian setup).
+All ML models use 5-fold `TimeSeriesSplit(gap=110)` during training. Operating thresholds (F1-optimal and P >= 0.90) and **best-model selection (by validation PR-AUC)** are determined strictly on the validation set; the test set is used only for final reporting.
 
-### Class Distribution
-| Split | Normal | Incident | Ratio |
-|-------|--------|----------|-------|
-| Train (70%) | 8,026 | 2,397 | 3.3:1 |
-| Val (15%) | 1,695 | 428 | 4.0:1 |
-| Test (15%) | 1,557 | 567 | 2.7:1 |
+### Training Cross-Validation PR-AUC (5-fold `TimeSeriesSplit`, `gap=110`)
 
-An **embargo gap** of 110 samples (`LONG_WINDOW + HORIZON`) is enforced between each split to eliminate information leakage through overlapping sliding windows.
-
----
-
-## Feature Engineering
-
-12 features extracted per time step from two concurrent windows:
-
-| # | Feature | Window | Purpose |
-|---|---------|--------|---------|
-| 1 | `Short_Mean` | Short (20) | Localized average level |
-| 2 | `Short_p90` | Short (20) | Tail-end utilization detection |
-| 3 | `Short_p99` | Short (20) | Extreme spike detection |
-| 4 | `Short_Min` | Short (20) | Sudden dip detection (cascading failures) |
-| 5 | `Short_Trend` | Short (20) | Rate of change (traffic spikes, ramps) |
-| 6 | `Short_Std` | Short (20) | Localized volatility |
-| 7 | `Short_Kurtosis` | Short (20) | Tail heaviness — distinguishes heavy-tail noise from anomalies |
-| 8 | `Long_Mean` | Long (100) | Baseline context / diurnal position anchor |
-| 9 | `Long_Std` | Long (100) | Background volatility level |
-| 10 | `Long_Trend` | Long (100) | **Slow drift detection** — critical for memory leaks |
-| 11 | `Mean_Ratio` | Cross-scale | Localized deviation from baseline (Short/Long mean) |
-| 12 | `Std_Ratio` | Cross-scale | Localized volatility spike detection (Short/Long std) |
-
-`Long_Trend` is the key addition for memory leak detection. Over 100 steps, a memory leak drifting at 0.15–0.35/step produces a detectable slope (~0.15–0.35), while the background random walk noise has a much flatter expected slope. `Short_Trend` (20 steps only) cannot distinguish leak drift from noise at this timescale.
-
----
-
-## Model Comparison
-
-Four models were trained and evaluated with identical preprocessing:
-
-1. **Rule-Based Baseline** (`src/rule_based.py`) — Fires if `Mean_Ratio > 1.15` OR `Short_p99 > 75`. No learning.
-2. **Logistic Regression** — `Pipeline(StandardScaler → LogisticRegression)`, `class_weight='balanced'`.
-3. **Random Forest** — `GridSearchCV` over `n_estimators`, `max_depth`, `min_samples_split`, `min_samples_leaf`, with `class_weight='balanced'`.
-4. **Gradient Boosting (Calibrated)** — `GridSearchCV` + `CalibratedClassifierCV(method='isotonic')` for probability calibration.
-
-All ML models use `TimeSeriesSplit(n_splits=5)` for cross-validation. **Thresholds are calibrated on the validation set using F1-optimal point** (maximizing balanced precision+recall) rather than forcing a fixed precision floor.
-
-### Cross-Validation PR-AUC (Training)
 | Model | CV PR-AUC |
-|-------|-----------|
-| Gradient Boosting | 0.7475 |
-| Random Forest | 0.7359 |
-| Logistic Regression | 0.7304 |
-| Rule-Based | 0.4551 |
+|-------|----------:|
+| Gradient Boosting | 0.7297 |
+| Random Forest | 0.7208 |
+| Logistic Regression | 0.7045 |
+| Rule-Based (train PR-AUC) | 0.5409 |
 
-### Test Set Results (F1-Optimal Threshold)
+### Validation Selection & Test Set Results (F1-Optimal Threshold)
 
-| Model | PR-AUC | ROC-AUC | Precision | Recall | F1 | F1-Thresh | P90-Thresh |
-|-------|--------|---------|-----------|--------|----|-----------|------------|
-| Rule-Based | 0.457 | 0.675 | 0.336 | 0.762 | 0.467 | 0.457 | 1.000 |
-| Logistic Regression | 0.802 | 0.867 | 0.658 | 0.771 | 0.710 | 0.494 | 0.857 |
-| Random Forest | 0.827 | 0.890 | 0.857 | 0.654 | 0.742 | 0.497 | 0.900 |
-| **Gradient Boosting** | **0.817** | **0.879** | **0.837** | **0.688** | **0.755** | **0.241** | **0.935** |
+| Model | Val PR-AUC | Test PR-AUC | Test ROC-AUC | Precision | Recall | F1 | F1-Thresh | P90-Thresh |
+|-------|-----------:|------------:|-------------:|----------:|-------:|---:|----------:|-----------:|
+| Rule-Based | 0.5818 | 0.3647 | 0.7473 | 0.3131 | 0.7807 | 0.4469 | 0.6716 | 1.0000 |
+| **Logistic Regression** | **0.7722** | **0.7751** | **0.8880** | **0.8850** | **0.6632** | **0.7582** | **0.8185** | **0.8150** |
+| Random Forest | 0.7487 | 0.7904 | 0.8966 | 0.7621 | 0.8198 | 0.7899 | 0.5181 | 0.9311 |
+| Gradient Boosting | 0.7355 | 0.7811 | 0.8698 | 0.8488 | 0.6449 | 0.7329 | 0.5031 | 0.8638 |
 
-![Model Comparison](images/model_comparison.png)
+Selected model on validation: **Logistic Regression** (`Val PR-AUC = 0.7722`). Although **Random Forest** achieves slightly higher Test PR-AUC (`0.7904` vs `0.7751`) and Test F1 (`0.7899` vs `0.7582`), we keep the validation winner to avoid model-selection leakage on a small test sample (`n = 6` incidents).
 
-### Key Observations
+![Model Comparison](results/model_comparison.png)
 
-- **Rule-Based baseline is substantially worse** (PR-AUC 0.46 vs 0.80+), confirming the problem is non-trivial and learned features provide real value.
-- **Calibrated GBT achieves the best F1 (0.755)** with the best balanced precision/recall trade-off (P=0.84, R=0.69). This is the expected outcome — GBT's ability to model non-linear feature interactions (ratio thresholds × trend directions) is critical for distinguishing memory leaks from noise.
-- **RF has the highest PR-AUC (0.827)** but slightly lower operational F1 (0.742) due to a more aggressive threshold. RF trades recall for higher precision (0.857 vs 0.837).
-- **LR achieves the highest recall (0.771)** but at the cost of precision (0.658). For environments where missing an incident is more costly than false alarms, LR may be preferred despite lower F1.
-- **Why GBT > LR is correct:** LR assumes linear feature-response relationships. But the diagnostic signal is non-linear — a `Mean_Ratio` of 1.10 combined with positive `Long_Trend` should be treated differently than `Mean_Ratio` of 1.10 with flat `Long_Trend` (the latter is noise, the former is a memory leak). Tree-based models capture these interactions natively.
-- **The two threshold columns** (F1-Thresh vs P90-Thresh) show how operating point choice affects deployment. GBT's F1-optimal threshold (0.241) gives the best balanced performance, while its precision-targeted threshold (0.935) would achieve very high precision but near-zero recall — confirming that **threshold strategy is as important as model selection**.
+## Test Evaluation & Lead Time (`Logistic Regression`)
 
----
+Classification report on test (`TP = 254`, `FP = 33`, `FN = 129`):
 
-## Evaluation Details
-
-### Dual Threshold Calibration
-Each model is evaluated at two operating points calibrated on the **validation set** (not test set):
-1. **F1-Optimal Threshold:** Maximizes F1 score (balanced precision + recall). Used as the primary metric.
-2. **Precision-Targeted Threshold (P ≥ 0.90):** For high-precision deployments where false alarms are expensive.
-
-### Alarm Cooldown (Debouncing)
-`apply_alarm_cooldown()` suppresses sequential alarm triggers for `COOLDOWN_STEPS = 25` time steps after each initial alert. Metrics are reported on raw predictions (pre-cooldown); the visualization shows post-cooldown operational behavior.
-
-### Threshold Sensitivity
-
-![Threshold Sensitivity](images/threshold_sensitivity.png)
-
----
-
-## Inference Pipeline (`src/predict.py`)
-
-The inference script demonstrates end-to-end model deployment:
-
-```bash
-python src/predict.py
-```
-
-**What it does:**
-1. Loads the best model (Calibrated GBT) from saved evaluation results
-2. Generates **new, unseen** telemetry (different random seed)
-3. Runs feature extraction → probability prediction → F1-optimal thresholding → cooldown filtering
-4. Matches alerts to known incidents and reports per-incident detection
-
-**Sample output (10 unseen incidents):**
-```
-Model: Gradient Boosting (F1=0.7551)
-Series length: 3000 | Incidents: 10 | Alerts raised: 43
-
-  traffic_spike             [269-313]    -> DETECTED
-  traffic_spike             [467-551]    -> DETECTED
-  cascading_failure         [597-665]    -> DETECTED
-  traffic_spike             [1087-1169]  -> DETECTED
-  cascading_failure         [1309-1355]  -> DETECTED
-  resource_saturation       [1369-1431]  -> DETECTED
-  traffic_spike             [1637-1722]  -> DETECTED
-  cascading_failure         [2605-2635]  -> DETECTED
-  resource_saturation       [2714-2780]  -> DETECTED
-  cascading_failure         [2803-2879]  -> DETECTED
-
-Detection rate: 10/10 (100%)
-```
-
----
-
-## Results & Analysis
-
-### Best Model: Calibrated Gradient Boosting (Selected by F1)
-
-| Class | Precision | Recall | F1-Score | Support |
-|-------|-----------|--------|----------|---------|
-| Normal | 0.89 | 0.95 | 0.92 | 1,557 |
-| Incident | 0.84 | 0.69 | 0.76 | 567 |
-| **Accuracy** | | | **0.88** | 2,124 |
+| Class | Precision | Recall | F1 | Support |
+|-------|----------:|-------:|---:|--------:|
+| Normal | 0.93 | 0.98 | 0.95 | 1,741 |
+| Incident | 0.89 | 0.66 | 0.76 | 383 |
 
 | Confusion Matrix | Precision-Recall Curve |
 | :---: | :---: |
-| <img src="images/confusion_matrix.png" height="300"> | <img src="images/pr_curve.png" height="300"> |
+| <img src="results/confusion_matrix.png" height="280"> | <img src="results/pr_curve.png" height="280"> |
 
-### Prediction Visualization
+![Model Predictions](results/predictions_plot.png)
+![Threshold Sensitivity](results/threshold_sensitivity.png)
+![Error Analysis](results/error_analysis.png)
+![Feature Importances (Random Forest)](results/feature_importances.png)
 
-![Model Predictions](images/predictions_plot.png)
+### Per-Incident Lead Time (Test Set)
 
-### Feature Importances (Gradient Boosting)
+First alarm within `[start - HORIZON, end)` (`lead_time = start - first_alarm`; positive means before incident onset):
 
-![Feature Importances](images/feature_importances.png)
+| Incident Type | Window | First Alarm | Timing |
+|---------------|--------|------------:|--------|
+| `traffic_spike` | `[13198-13260]` | 13201 | during (+3 after start) |
+| `resource_saturation` | `[13287-13372]` | 13292 | during (+5 after start) |
+| `traffic_spike` | `[13691-13734]` | 13697 | during (+6 after start) |
+| `cascading_failure` | `[14043-14106]` | 14058 | during (+15 after start) |
+| `cascading_failure` | `[14231-14267]` | 14241 | during (+10 after start) |
+| `resource_saturation` | `[14568-14608]` | 14570 | during (+2 after start) |
 
----
+Summary: **6/6 detected**, **0 before start**, **6 during incident**, **0 missed**, median lead time **-5.5 steps**.
 
-## Error Analysis
+## Inference Demo (`src/predict.py`)
 
-### False Positive Characterization (76 FPs)
+Loads the validation-selected model (`Logistic Regression`), generates an unseen 3,000-step series with `seed = SEED + 999` (10 incidents, 5 false precursors), applies the validation F1-optimal threshold (`0.818`) and alarm cooldown (`COOLDOWN_STEPS = 25`):
 
-| Feature | FP Mean | TP Mean | Interpretation |
-|---------|---------|---------|---------------|
-| `Mean_Ratio` | 1.082 | 1.160 | FPs have lower deviation — borderline anomalies |
-| `Short_p99` | 80.7 | 88.4 | FPs are moderate spikes, not extreme |
-| `Short_Trend` | 0.094 | 0.462 | FPs lack the ascending trend of real incidents |
-| `Short_Kurtosis` | 0.743 | 0.302 | FPs have higher kurtosis — heavy-tail noise spikes |
+- Raw positive predictions: `438 / 2,890` -> `22` alerts after cooldown
+- Incident detection: `9/10` (`90%`: `1` before start, `8` during incident, `1` `memory_leak` missed)
 
-**Diagnosis:** False positives are triggered by **heavy-tail noise spikes** and **false precursors**. They exhibit elevated percentiles without the sustained ascending trend of real incidents. Kurtosis is higher in FPs than TPs, confirming the heavy-tail noise origin.
+## Known Limitations
 
-### False Negative Characterization (177 FNs)
+- **100% synthetic univariate data:** Telemetry, noise, and incident signatures are generated in Python rather than collected from real cloud infrastructure, and only a single metric channel is modeled.
+- **Small test incident sample (`n = 6`):** Only 6 incidents fall in the 15% test split for `SEED = 167` (and `memory_leak` does not occur in this tail slice), so per-type recall and model rankings have high variance.
+- **Target `y = 1` includes incident duration:** Because `y = 1` is active both `H = 10` steps before onset and throughout the incident itself, standard binary recall conflates early warnings with in-progress detections. On the test split, all 6 detections fired 2–15 steps after incident start (0 early warnings before onset).
+- **Flat `src/` imports:** Modules inside `src/` use flat sibling imports (e.g. `import config`), so scripts must be run directly via `python src/<script>.py` (or with `PYTHONPATH=src`).
 
-| Feature | FN Mean | TP Mean | Interpretation |
-|---------|---------|---------|---------------|
-| `Mean_Ratio` | 0.971 | 1.160 | FNs show no deviation from baseline |
-| `Short_Trend` | -0.042 | 0.462 | FNs have flat or slightly negative trend |
-| `Long_Trend` | -0.031 | 0.161 | FNs have no sustained drift |
+## Testing & CI
 
-**Diagnosis:** Remaining false negatives are predominantly the early phase of slow-onset incidents where the model has not yet accumulated enough evidence. The `Long_Trend` feature captures the drift once it's sustained, but the earliest time steps of a memory leak are still indistinguishable from noise.
-
-![Error Analysis](images/error_analysis.png)
-
-### Per-Incident-Type Detection Rates
-
-| Incident Type | Detected | Rate |
-|---------------|----------|------|
-| Traffic Spike | 3/3 | 100% |
-| Cascading Failure | 3/3 | 100% |
-| Resource Saturation | 1/1 | 100% |
-| Memory Leak | 1/1 | **100%** |
-
-All four incident types are now detected at 100%. The addition of `Long_Trend` (slope over 100-step window) was critical for memory leak detection — previously at 0% with only `Short_Trend` (20-step window).
-
----
-
-## Limitations & Known Weaknesses
-
-1. **Early-phase memory leaks remain difficult:** While the model now detects memory leaks overall, the first 10–15 steps of a slow drift are still indistinguishable from noise. This is a fundamental signal-to-noise limitation, not a model deficiency.
-2. **Single-variate telemetry:** Real cloud infrastructure provides multivariate signals (CPU, memory, network, disk). Cross-metric correlations (e.g., memory leak → CPU spike) would improve both precision and recall.
-3. **Static false precursor injection:** Current false precursors are randomized. Adversarially designed precursors correlated with the diurnal cycle would be more realistic.
-4. **No concept drift handling:** The non-stationary drift is unbounded. Over very long series, feature distributions shift, requiring periodic retraining or online adaptation.
-5. **Class imbalance strategy:** `class_weight='balanced'` is the primary mechanism. SMOTE with temporal awareness or focal loss were not explored.
-6. **GBT calibration trade-off:** Isotonic regression calibration improves threshold usability but adds training overhead and may reduce sharpness of probability estimates on small datasets.
-
----
-
-## Testing
-
-The `pytest` suite (`tests/test_pipeline.py`) validates 11 test cases:
-
-- Data generator output shapes and incident metadata structure
-- False precursor injection correctness (no label contamination)
-- Multiscale window feature matrix dimensions (12 features)
-- Forward-looking label correctness
-- Alarm cooldown suppression logic
-- Precision-targeted threshold edge-case fallbacks
-- F1-optimal threshold correctness
-- Rule-based baseline prediction accuracy
-- End-to-end pipeline smoke test with proper train/val split
-
-```bash
-pytest tests/ -v
-```
-
----
-
-## Future Work
-
-- **Multi-variate features:** Ingest CPU, memory, network I/O, disk queue for cross-metric detection.
-- **Online drift adaptation:** CUSUM or ADWIN change-point detection for non-stationary environments.
-- **Alert explainability:** SHAP values per alert for SRE triage context.
-- **Streaming deployment:** Migrate `create_multiscale_sliding_window` to Kafka/Flink.
-- **Human feedback loop:** Flag alerts as helpful/false for continuous retraining.
+`pytest tests/ -v` runs 14 unit and smoke tests covering synthetic data generation (determinism and seed variation), sliding-window shapes and labels, embargo-gap leakage checks, cooldown logic (including index `0`), threshold selection, and the rule-based baseline. `.github/workflows/ci.yml` runs `pytest` on Python 3.11 and 3.12 on push and pull request.
