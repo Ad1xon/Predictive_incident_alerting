@@ -36,7 +36,12 @@ DATA_DIR = os.path.join(ROOT_DIR, 'data')
 MODELS_DIR = os.path.join(ROOT_DIR, 'models')
 RESULTS_DIR = os.path.join(ROOT_DIR, 'results')
 
-MODEL_PATH = os.path.join(MODELS_DIR, 'predictive_model.pkl')
+MODEL_PATHS = {
+    'Rule-Based': os.path.join(MODELS_DIR, 'rule_based.pkl'),
+    'Logistic Regression': os.path.join(MODELS_DIR, 'logistic_regression.pkl'),
+    'Random Forest': os.path.join(MODELS_DIR, 'random_forest.pkl'),
+    'Gradient Boosting': os.path.join(MODELS_DIR, 'gradient_boosting.pkl'),
+}
 
 FEATURE_NAMES = [
     'Short_Mean', 'Short_p90', 'Short_p99', 'Short_Min', 'Short_Trend',
