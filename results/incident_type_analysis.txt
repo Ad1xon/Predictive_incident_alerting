@@ -1,8 +1,17 @@
 
 ============================================================
-PER-INCIDENT-TYPE DETECTION ANALYSIS
+PER-INCIDENT-TYPE DETECTION & LEAD TIME ANALYSIS
 ============================================================
-  cascading_failure         | Detected: 3/3 (100%)
-  memory_leak               | Detected: 1/1 (100%)
-  resource_saturation       | Detected: 1/1 (100%)
-  traffic_spike             | Detected: 3/3 (100%)
+  cascading_failure         | Detected: 2/2 (100%) | before_start=0 | during=2
+  resource_saturation       | Detected: 2/2 (100%) | before_start=0 | during=2
+  traffic_spike             | Detected: 2/2 (100%) | before_start=0 | during=2
+
+--- LEAD TIME BY INCIDENT ---
+  traffic_spike          [13198-13260] | first_alarm=13201 | during incident (3 steps after start)
+  resource_saturation    [13287-13372] | first_alarm=13292 | during incident (5 steps after start)
+  traffic_spike          [13691-13734] | first_alarm=13697 | during incident (6 steps after start)
+  cascading_failure      [14043-14106] | first_alarm=14058 | during incident (15 steps after start)
+  cascading_failure      [14231-14267] | first_alarm=14241 | during incident (10 steps after start)
+  resource_saturation    [14568-14608] | first_alarm=14570 | during incident (2 steps after start)
+
+Summary (6 incidents): 0 before start, 6 during incident, 0 missed | median lead time: -5.5 steps

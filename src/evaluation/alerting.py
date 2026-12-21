@@ -9,7 +9,7 @@ def apply_alarm_cooldown(y_pred: NDArray[np.int_], cooldown_steps: int) -> NDArr
     filtered_pred = np.copy(y_pred)
     cooldown_counter = 0
 
-    for i in range(1, len(filtered_pred)):
+    for i in range(len(filtered_pred)):
         if cooldown_counter > 0:
             filtered_pred[i] = 0
             cooldown_counter -= 1

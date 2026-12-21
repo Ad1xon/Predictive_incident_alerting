@@ -9,6 +9,27 @@ from create_sliding_window import create_multiscale_sliding_window
 from collections import Counter
 
 
+def compute_embargo_split_indices(
+    total: int,
+    gap: int = config.EMBARGO_GAP,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.85,
+) -> dict[str, int]:
+    """Computes chronological train/val/test boundaries separated by an embargo gap."""
+    train_end = int(total * train_ratio)
+    val_start = train_end + gap
+    val_end = int(total * val_ratio)
+    test_start = val_end + gap
+    if val_start >= val_end or test_start >= total:
+        raise ValueError(f"Dataset of length {total} is too short for embargo gap {gap}.")
+    return {
+        "train_end": train_end,
+        "val_start": val_start,
+        "val_end": val_end,
+        "test_start": test_start,
+    }
+
+
 def main() -> None:
     """Generates synthetic data with embargo-gapped chronological train/val/test splits."""
     setup_logging('prepare_data')
@@ -22,6 +43,7 @@ def main() -> None:
         length=config.SERIES_LENGTH,
         num_incidents=config.NUM_INCIDENTS,
         num_false_precursors=config.NUM_FALSE_PRECURSORS,
+        seed=config.SEED,
     )
 
     logging.info(f"Applying multi-scale sliding window (Short={config.SHORT_WINDOW}, Long={config.LONG_WINDOW}, H={config.HORIZON})...")
@@ -35,11 +57,11 @@ def main() -> None:
     logging.info(f"Full Dataset — Class distribution: {Counter(y)}")
 
     gap = config.EMBARGO_GAP
-    total = len(X)
-    train_end = int(total * 0.70)
-    val_start = train_end + gap
-    val_end = int(total * 0.85)
-    test_start = val_end + gap
+    bounds = compute_embargo_split_indices(len(X), gap=gap)
+    train_end = bounds["train_end"]
+    val_start = bounds["val_start"]
+    val_end = bounds["val_end"]
+    test_start = bounds["test_start"]
 
     X_train = X[:train_end]
     y_train = y[:train_end]

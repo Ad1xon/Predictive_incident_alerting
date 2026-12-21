@@ -1,12 +1,13 @@
-Best Model: Gradient Boosting
-F1-Optimal Threshold (from Validation Set): 0.241
-Precision-Targeted Threshold: 0.935
+Best Model (by Validation PR-AUC): Logistic Regression
+Validation PR-AUC: 0.7722
+F1-Optimal Threshold (from Validation Set): 0.819
+Precision-Targeted Threshold: 0.815
 
               precision    recall  f1-score   support
 
-      Normal       0.89      0.95      0.92      1557
-    Incident       0.84      0.69      0.76       567
+      Normal       0.93      0.98      0.95      1741
+    Incident       0.89      0.66      0.76       383
 
-    accuracy                           0.88      2124
-   macro avg       0.87      0.82      0.84      2124
-weighted avg       0.88      0.88      0.88      2124
+    accuracy                           0.92      2124
+   macro avg       0.91      0.82      0.86      2124
+weighted avg       0.92      0.92      0.92      2124
