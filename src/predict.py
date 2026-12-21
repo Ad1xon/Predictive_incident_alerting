@@ -11,32 +11,36 @@ from evaluation.alerting import apply_alarm_cooldown, find_f1_optimal_threshold
 
 
 def load_best_model():
-    """Loads the best model (by F1) from the saved model comparison results."""
+    """Loads the best model selected by validation PR-AUC from saved comparison results."""
     comparison_path = os.path.join(config.RESULTS_DIR, 'model_comparison.txt')
     if not os.path.exists(comparison_path):
         raise FileNotFoundError("Run evaluate.py first to generate model comparison results.")
 
-    model_files = {
-        'Rule-Based': os.path.join(config.MODELS_DIR, 'rule_based.pkl'),
-        'Logistic Regression': os.path.join(config.MODELS_DIR, 'logistic_regression.pkl'),
-        'Random Forest': config.MODEL_PATH,
-        'Gradient Boosting': os.path.join(config.MODELS_DIR, 'gradient_boosting.pkl'),
-    }
+    model_files = config.MODEL_PATHS
 
-    best_f1 = -1
+    best_score = -1.0
     best_name = None
+    val_col_idx = 1
     with open(comparison_path, 'r') as f:
         for line in f:
-            for name, path in model_files.items():
-                if line.strip().startswith(name):
-                    parts = line.strip().split('|')
-                    f1_val = float(parts[5].strip())
-                    if f1_val > best_f1:
-                        best_f1 = f1_val
-                        best_name = name
+            parts = [p.strip() for p in line.strip().split('|')]
+            if not parts:
+                continue
+            if parts[0] == 'Model' and 'Val-PR-AUC' in parts:
+                val_col_idx = parts.index('Val-PR-AUC')
+                continue
+            name = parts[0]
+            if name in model_files and len(parts) > val_col_idx:
+                val_pr_auc = float(parts[val_col_idx])
+                if val_pr_auc > best_score:
+                    best_score = val_pr_auc
+                    best_name = name
+
+    if best_name is None:
+        raise ValueError(f"No model rows found in {comparison_path}.")
 
     model = joblib.load(model_files[best_name])
-    logging.info(f"Loaded best model: {best_name} (F1={best_f1:.4f})")
+    logging.info(f"Loaded best model: {best_name} (Val PR-AUC={best_score:.4f})")
     return model, best_name
 
 
@@ -92,10 +96,13 @@ def main() -> None:
     logging.info(f"Using model: {model_name}")
 
     logging.info("\n--- Generating new unseen telemetry (seed offset for novelty) ---")
-    np.random.seed(config.SEED + 999)
-
     from generate_synthetic_timeseries import generate_synthetic_timeseries
-    t, series, labels, metadata = generate_synthetic_timeseries(length=3000, num_incidents=10, num_false_precursors=5)
+    t, series, labels, metadata = generate_synthetic_timeseries(
+        length=3000,
+        num_incidents=10,
+        num_false_precursors=5,
+        seed=config.SEED + 999,
+    )
 
     logging.info(f"Generated {len(metadata)} incidents: {[m['type'] for m in metadata]}")
 
@@ -107,15 +114,29 @@ def main() -> None:
     logging.info(f"Incidents in data: {len(metadata)}")
     logging.info(f"Alerts raised: {result['num_alerts']}")
 
-    detected = 0
-    for m in metadata:
-        alert_in_range = any(m['start'] - config.HORIZON <= idx <= m['end'] for idx in result['alert_indices'])
-        status = "DETECTED" if alert_in_range else "MISSED"
-        if alert_in_range:
-            detected += 1
+    before_start = 0
+    during = 0
+    missed = 0
+    for m in sorted(metadata, key=lambda item: item['start']):
+        window_alerts = [int(idx) for idx in result['alert_indices'] if m['start'] - config.HORIZON <= idx < m['end']]
+        if window_alerts:
+            lead_time = m['start'] - window_alerts[0]
+            if lead_time > 0:
+                before_start += 1
+                status = f"DETECTED before start (+{lead_time} steps)"
+            else:
+                during += 1
+                status = f"DETECTED during incident ({-lead_time} steps after start)"
+        else:
+            missed += 1
+            status = "MISSED"
         logging.info(f"  {m['type']:25s} [{m['start']}-{m['end']}] -> {status}")
 
-    logging.info(f"\nDetection rate: {detected}/{len(metadata)} ({detected/len(metadata):.0%})")
+    detected = before_start + during
+    logging.info(
+        f"\nDetection rate: {detected}/{len(metadata)} ({detected/len(metadata):.0%}) "
+        f"| before_start={before_start}, during={during}, missed={missed}"
+    )
     logging.info("Inference pipeline complete.")
 
 

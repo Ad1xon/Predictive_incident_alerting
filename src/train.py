@@ -27,7 +27,7 @@ def main() -> None:
         logging.error("Data not found! Run prepare_data.py first.")
         return
 
-    tscv = TimeSeriesSplit(n_splits=config.CV_FOLDS)
+    tscv = TimeSeriesSplit(n_splits=config.CV_FOLDS, gap=config.EMBARGO_GAP)
     cv_results = {}
 
     logging.info("=== Model 1/4: Rule-Based Baseline ===")
@@ -37,7 +37,7 @@ def main() -> None:
     rule_prauc = average_precision_score(y_train, rule_probs)
     cv_results['Rule-Based'] = rule_prauc
     logging.info(f"Rule-Based train PR-AUC: {rule_prauc:.4f}")
-    joblib.dump(rule_model, os.path.join(config.MODELS_DIR, 'rule_based.pkl'))
+    joblib.dump(rule_model, config.MODEL_PATHS['Rule-Based'])
 
     logging.info("=== Model 2/4: Logistic Regression (Scaled) ===")
     lr_pipeline = Pipeline([
@@ -48,7 +48,7 @@ def main() -> None:
     cv_results['Logistic Regression'] = float(np.mean(lr_scores))
     logging.info(f"LR CV PR-AUC: {np.mean(lr_scores):.4f} (+/- {np.std(lr_scores):.4f})")
     lr_pipeline.fit(X_train, y_train)
-    joblib.dump(lr_pipeline, os.path.join(config.MODELS_DIR, 'logistic_regression.pkl'))
+    joblib.dump(lr_pipeline, config.MODEL_PATHS['Logistic Regression'])
 
     logging.info("=== Model 3/4: Random Forest (GridSearchCV) ===")
     rf_base = RandomForestClassifier(random_state=config.SEED, class_weight='balanced')
@@ -69,7 +69,7 @@ def main() -> None:
     grid_rf.fit(X_train, y_train)
     cv_results['Random Forest'] = float(grid_rf.best_score_)
     logging.info(f"RF Best CV PR-AUC: {grid_rf.best_score_:.4f} | Params: {grid_rf.best_params_}")
-    joblib.dump(grid_rf.best_estimator_, config.MODEL_PATH)
+    joblib.dump(grid_rf.best_estimator_, config.MODEL_PATHS['Random Forest'])
 
     logging.info("=== Model 4/4: Gradient Boosting (Calibrated) ===")
     gbt_base = GradientBoostingClassifier(random_state=config.SEED)
@@ -90,14 +90,17 @@ def main() -> None:
     grid_gbt.fit(X_train, y_train)
     logging.info(f"GBT raw CV PR-AUC: {grid_gbt.best_score_:.4f} | Params: {grid_gbt.best_params_}")
 
-    logging.info("Calibrating GBT probabilities with isotonic regression...")
-    calibrated_gbt = CalibratedClassifierCV(grid_gbt.best_estimator_, method='isotonic', cv=3)
+    # Use chronological TimeSeriesSplit with an embargo gap (LONG_WINDOW + HORIZON)
+    # instead of StratifiedKFold so overlapping sliding windows cannot leak across calibration folds.
+    logging.info("Calibrating GBT probabilities with isotonic regression (chronological CV with embargo)...")
+    cal_cv = TimeSeriesSplit(n_splits=3, gap=config.EMBARGO_GAP)
+    calibrated_gbt = CalibratedClassifierCV(grid_gbt.best_estimator_, method='isotonic', cv=cal_cv)
     calibrated_gbt.fit(X_train, y_train)
     cal_probs = calibrated_gbt.predict_proba(X_train)[:, 1]
     cal_prauc = average_precision_score(y_train, cal_probs)
     cv_results['Gradient Boosting'] = float(grid_gbt.best_score_)
     logging.info(f"GBT calibrated train PR-AUC: {cal_prauc:.4f}")
-    joblib.dump(calibrated_gbt, os.path.join(config.MODELS_DIR, 'gradient_boosting.pkl'))
+    joblib.dump(calibrated_gbt, config.MODEL_PATHS['Gradient Boosting'])
 
     with open(os.path.join(config.MODELS_DIR, 'cv_comparison.json'), 'w') as f:
         json.dump(cv_results, f, indent=2)
