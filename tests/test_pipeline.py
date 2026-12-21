@@ -3,12 +3,14 @@ import sys
 import warnings
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import TimeSeriesSplit
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../src')))
 
 from src.generate_synthetic_timeseries import generate_synthetic_timeseries
 from src.create_sliding_window import create_multiscale_sliding_window, calculate_trend
 from src.evaluation.alerting import apply_alarm_cooldown, find_optimal_threshold, find_f1_optimal_threshold
+from src.prepare_data import compute_embargo_split_indices
 from src.rule_based import RuleBasedBaseline
 
 
@@ -135,12 +137,15 @@ def test_rule_based_baseline() -> None:
 
 def test_end_to_end_smoke_test() -> None:
     """Runs full pipeline: Generate -> Window -> Train -> Predict on separate val set."""
-    t, series, labels, metadata = generate_synthetic_timeseries(length=800, num_incidents=3)
+    t, series, labels, metadata = generate_synthetic_timeseries(length=1500, num_incidents=6, seed=42)
     X, y = create_multiscale_sliding_window(series, labels, short_w=10, long_w=30, horizon=5)
 
     split = int(len(X) * 0.7)
     X_train, X_val = X[:split], X[split:]
     y_train, y_val = y[:split], y[split:]
+
+    assert np.sum(y_train) > 0
+    assert np.sum(y_val) > 0
 
     model = RandomForestClassifier(n_estimators=5, max_depth=3, random_state=42, class_weight='balanced')
     model.fit(X_train, y_train)
@@ -150,3 +155,52 @@ def test_end_to_end_smoke_test() -> None:
 
     assert thresh is not None
     assert 0.0 <= thresh <= 1.0
+
+
+def test_embargo_gap_prevents_window_horizon_overlap() -> None:
+    """Ensures no validation or test window overlaps a training window or its label horizon."""
+    import src.config as cfg
+
+    total_samples = cfg.SERIES_LENGTH - cfg.LONG_WINDOW - cfg.HORIZON
+    bounds = compute_embargo_split_indices(total=total_samples, gap=cfg.EMBARGO_GAP)
+
+    # Sample i touches raw indices [i, i + LONG_WINDOW + HORIZON - 1].
+    span = cfg.LONG_WINDOW + cfg.HORIZON
+    max_train_raw_idx = (bounds["train_end"] - 1) + span - 1
+    min_val_raw_idx = bounds["val_start"]
+    max_val_raw_idx = (bounds["val_end"] - 1) + span - 1
+    min_test_raw_idx = bounds["test_start"]
+
+    assert max_train_raw_idx < min_val_raw_idx
+    assert max_val_raw_idx < min_test_raw_idx
+
+    tscv = TimeSeriesSplit(n_splits=3, gap=cfg.EMBARGO_GAP)
+    for train_idx, cal_idx in tscv.split(np.arange(2000)):
+        assert train_idx[-1] + span - 1 < cal_idx[0]
+
+
+def test_generate_synthetic_timeseries_seed_determinism_and_variation() -> None:
+    """Verifies identical seeds reproduce the series while different seeds produce distinct series."""
+    _, series_a1, labels_a1, meta_a1 = generate_synthetic_timeseries(
+        length=600, num_incidents=3, num_false_precursors=2, seed=42
+    )
+    _, series_a2, labels_a2, meta_a2 = generate_synthetic_timeseries(
+        length=600, num_incidents=3, num_false_precursors=2, seed=42
+    )
+    _, series_b, _, _ = generate_synthetic_timeseries(
+        length=600, num_incidents=3, num_false_precursors=2, seed=43
+    )
+
+    np.testing.assert_array_equal(series_a1, series_a2)
+    np.testing.assert_array_equal(labels_a1, labels_a2)
+    assert meta_a1 == meta_a2
+    assert not np.array_equal(series_a1, series_b)
+
+
+def test_apply_alarm_cooldown_triggers_at_index_zero() -> None:
+    """Ensures an alarm at index 0 activates cooldown suppression for following steps."""
+    y_pred = np.array([1, 1, 1, 0, 1])
+    filtered = apply_alarm_cooldown(y_pred, cooldown_steps=2)
+
+    expected = np.array([1, 0, 0, 0, 1])
+    np.testing.assert_array_equal(filtered, expected)
